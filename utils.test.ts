@@ -1,5 +1,13 @@
 import { describe, it, expect } from 'vitest';
-import { calculateMonthStats, calculateBalancesChain, roundCurrency } from './utils';
+import {
+  calculateMonthStats,
+  calculateBalancesChain,
+  roundCurrency,
+  sanitizeAttendance,
+  sanitizeCashAdvances,
+  sanitizeSettlements,
+  sanitizeStartDate,
+} from './utils';
 import { AttendanceRecord } from './types';
 
 describe('calculateMonthStats', () => {
@@ -182,6 +190,74 @@ describe('calculateBalancesChain', () => {
     const res = calculateBalancesChain(decTarget, attendance, cashAdvances, {}, 12000, 2, decToday, '2026-11');
     expect(res.outstandingBalance).toBe(600);
     expect(res.currentMonthPayouts).toBe(600);
+    expect(res.effectiveCurrentMonthPayouts).toBe(600);
     expect(roundCurrency(Math.max(0, res.outstandingBalance - res.currentMonthPayouts))).toBe(0);
+  });
+
+  it('carries forward negative balance when advances exceed accrued salary', () => {
+    const cashAdvances = [
+      { id: '1', amount: 35000, date: '2026-05-10', description: 'Large advance', type: 'ADVANCE' as const },
+    ];
+    const targetDate = new Date(2026, 5, 1); // June 2026
+    const res = calculateBalancesChain(targetDate, {}, cashAdvances, { '2026-05': 0 }, baseSalary, freeAbsents, actualToday, '2026-05');
+
+    // May salary = 30000 - 35000 advance = -5000 carried into June
+    expect(res.outstandingBalance).toBe(-5000);
+    expect(res.effectiveCurrentMonthPayouts).toBe(0);
+  });
+
+  it('caps effectiveCurrentMonthPayouts at positive outstandingBalance if past month was settled', () => {
+    const cashAdvances = [
+      { id: '1', amount: 600, date: '2026-06-13', description: 'Orphaned payout', type: 'PAYOUT' as const },
+    ];
+    // May 2026 was settled fully (30000 paid for 30000 accrued)
+    const targetDate = new Date(2026, 5, 1); // June 2026
+    const res = calculateBalancesChain(targetDate, {}, cashAdvances, { '2026-05': 30000 }, baseSalary, freeAbsents, actualToday, '2026-05');
+
+    expect(res.outstandingBalance).toBe(0);
+    expect(res.currentMonthPayouts).toBe(600);
+    expect(res.effectiveCurrentMonthPayouts).toBe(0);
+  });
+
+  it('computes earliestUnsettledNetDue in single pass and stops before future months even when target month has no data', () => {
+    const cashAdvances = [
+      { id: '1', amount: 1000, date: '2026-05-10', description: 'May advance', type: 'ADVANCE' as const },
+      { id: '2', amount: 5000, date: '2026-09-01', description: 'Future advance', type: 'ADVANCE' as const },
+    ];
+    // Target is July 2026 (no data in July), September has data
+    const targetDate = new Date(2026, 6, 1);
+    const res = calculateBalancesChain(targetDate, {}, cashAdvances, {}, baseSalary, freeAbsents, actualToday, '2026-05');
+
+    // May (30000 - 1000 = 29000) + June (30000) = 59000; Sept must not be included
+    expect(res.outstandingBalance).toBe(59000);
+    expect(res.unsettledMonths).toEqual(['2026-05', '2026-06']);
+    expect(res.earliestUnsettledNetDue).toBe(29000);
+  });
+});
+
+describe('sanitizers', () => {
+  it('filters malformed entries from attendance, cashAdvances, settlements, and startDate', () => {
+    expect(sanitizeAttendance({ '2026-07-01': 'ABSENT', bad: 'PRESENT', '2026-07-02': 'INVALID' })).toEqual({
+      '2026-07-01': 'ABSENT',
+    });
+
+    expect(
+      sanitizeCashAdvances([
+        { id: '1', amount: 500, date: '2026-07-05', description: 'ok', type: 'PAYOUT' },
+        { id: '', amount: 500, date: '2026-07-05' },
+        { id: '2', amount: -10, date: '2026-07-05' },
+        { id: '3', amount: 100, date: 'bad-date' },
+        null,
+      ])
+    ).toEqual([
+      { id: '1', amount: 500, date: '2026-07-05', description: 'ok', type: 'PAYOUT' },
+    ]);
+
+    expect(sanitizeSettlements({ '2026-06': 1000, '2026-05': -5, bad: 100 })).toEqual({
+      '2026-06': 1000,
+    });
+
+    expect(sanitizeStartDate('2026-05')).toBe('2026-05');
+    expect(sanitizeStartDate('invalid')).toBe('');
   });
 });

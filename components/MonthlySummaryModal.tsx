@@ -16,6 +16,8 @@ interface MonthlySummaryModalProps {
   freeAbsentsPerMonth: number;
   outstandingBalance: number;
   currentMonthPayouts: number;
+  actualToday: Date;
+  effectiveStartDate: string;
 }
 
 export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
@@ -31,6 +33,8 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
   freeAbsentsPerMonth,
   outstandingBalance,
   currentMonthPayouts,
+  actualToday,
+  effectiveStartDate,
 }) => {
   const [maidName, setMaidName] = useState<string>('');
   const [employerName, setEmployerName] = useState<string>('');
@@ -58,8 +62,9 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
     }> = [];
 
     const totalDays = stats.totalDays;
-    const today = new Date();
-    const comparisonToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    const comparisonToday = new Date(actualToday.getFullYear(), actualToday.getMonth(), actualToday.getDate());
+    const currentMonthKey = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}`;
+    const isBeforeStart = currentMonthKey < effectiveStartDate;
 
     // Keep track of absent count to determine paid leave vs charged absent
     let absentCounter = 0;
@@ -75,7 +80,11 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
       let statusText = 'Present (Auto)';
       let amount = stats.dailyRate;
 
-      if (isPastOrToday) {
+      if (isBeforeStart) {
+        status = 'FUTURE';
+        statusText = 'Before Start Date';
+        amount = 0;
+      } else if (isPastOrToday) {
         if (record === 'ABSENT') {
           absentCounter++;
           if (absentCounter <= freeAbsentsPerMonth) {
@@ -131,7 +140,7 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
     }
 
     return days;
-  }, [currentYear, currentMonth, attendance, stats, freeAbsentsPerMonth]);
+  }, [currentYear, currentMonth, attendance, stats, freeAbsentsPerMonth, actualToday, effectiveStartDate]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -339,6 +348,13 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
                         <td className="py-2.5 px-3">Previous Outstanding Balance</td>
                         <td className="py-2.5 px-3 text-right">Unpaid balance from past months</td>
                         <td className="py-2.5 px-3 text-right font-bold">+₹{outstandingBalance.toLocaleString()}</td>
+                      </tr>
+                    )}
+                    {outstandingBalance < 0 && (
+                      <tr className="text-amber-700 dark:text-amber-400 bg-amber-50/20 dark:bg-amber-950/20 print:bg-white font-semibold">
+                        <td className="py-2.5 px-3">Less: Previous Excess Advance</td>
+                        <td className="py-2.5 px-3 text-right">Overpayment carried from past months</td>
+                        <td className="py-2.5 px-3 text-right font-bold">-₹{Math.abs(outstandingBalance).toLocaleString()}</td>
                       </tr>
                     )}
                     {currentMonthPayouts > 0 && (

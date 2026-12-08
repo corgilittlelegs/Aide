@@ -15,7 +15,7 @@ interface AttendanceCalendarProps {
   effectiveStartDate: string;
 }
 
-export const AttendanceCalendar: React.FC<AttendanceCalendarProps> = ({
+export const AttendanceCalendar: React.FC<AttendanceCalendarProps> = React.memo(({
   currentDate,
   today,
   onPrevMonth,
@@ -126,7 +126,7 @@ export const AttendanceCalendar: React.FC<AttendanceCalendarProps> = ({
         isImplicit = true;
       }
 
-      const isToday = new Date().toDateString() === dayDate.toDateString();
+      const isToday = normalizedToday.toDateString() === dayDate.toDateString();
 
       const getAriaLabel = () => {
         const dateStrLong = dayDate.toLocaleDateString('en-US', {
@@ -243,4 +243,4 @@ export const AttendanceCalendar: React.FC<AttendanceCalendarProps> = ({
       </div>
     </div>
   );
-};
+});

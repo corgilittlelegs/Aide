@@ -19,7 +19,15 @@
         },
         "cashAdvances": {
           "type": "array",
-          "description": "List of recorded cash advances requested by the maid."
+          "description": "List of recorded cash advances and outstanding payouts."
+        },
+        "settlements": {
+          "type": "object",
+          "description": "A map of month keys (YYYY-MM) to settled amounts."
+        },
+        "startDate": {
+          "type": "string",
+          "description": "Onboarding start month (YYYY-MM)."
         },
         "updatedAt": {
           "type": "string",

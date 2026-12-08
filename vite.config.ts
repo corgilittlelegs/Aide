@@ -63,6 +63,16 @@ export default defineConfig(() => {
         alias: {
           '@': path.resolve(__dirname, '.'),
         }
+      },
+      build: {
+        rollupOptions: {
+          output: {
+            manualChunks: {
+              firebase: ['firebase/app', 'firebase/firestore'],
+              icons: ['lucide-react']
+            }
+          }
+        }
       }
     };
 });

@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { Wallet, CalendarCheck, CalendarX, Calculator, Coins, Download, Sliders, Lock, Cloud, Copy, Check, RefreshCw, AlertCircle, Trash2, Banknote, FileText, Moon, Sun, ChevronDown, Settings, X } from 'lucide-react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { Wallet, CalendarCheck, Calculator, Download, Sliders, Lock, Unlock, Cloud, Copy, Check, AlertCircle, Trash2, Banknote, FileText, Moon, Sun, ChevronDown, Settings, X } from 'lucide-react';
 import { AttendanceCalendar } from './components/AttendanceCalendar';
 import { StatCard } from './components/StatCard';
 import { SalaryVisualization } from './components/SalaryVisualization';
@@ -18,7 +18,17 @@ const PWAUpdatePrompt = React.lazy(() =>
 import { AttendanceRecord, AttendanceStatus, MonthStats, CashAdvance } from './types';
 import { APP_VERSION, BASE_SALARY, FREE_ABSENTS_PER_MONTH, MONTH_NAMES } from './constants';
 import { generateUniqueSyncCode, saveTrackerData, subscribeToTracker, checkSyncCodeExists, updateSingleAttendance, addCashAdvance, deleteCashAdvance, updateConfig } from './firebase';
-import { calculateMonthStats, calculateBalancesChain, readJSON, getEffectiveStartDate, roundCurrency } from './utils';
+import {
+  calculateMonthStats,
+  calculateBalancesChain,
+  readJSON,
+  getEffectiveStartDate,
+  roundCurrency,
+  sanitizeAttendance,
+  sanitizeCashAdvances,
+  sanitizeSettlements,
+  sanitizeStartDate,
+} from './utils';
 
 const App: React.FC = () => {
   // --- Dark Mode State ---
@@ -41,30 +51,31 @@ const App: React.FC = () => {
   // --- State ---
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
   const [attendance, setAttendance] = useState<AttendanceRecord>(() =>
-    readJSON<AttendanceRecord>('maid-attendance-data', {})
+    sanitizeAttendance(readJSON<unknown>('maid-attendance-data', {}))
   );
   const [isSummaryOpen, setIsSummaryOpen] = useState<boolean>(false);
   const [isActionsOpen, setIsActionsOpen] = useState<boolean>(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [isPastMonthUnlocked, setIsPastMonthUnlocked] = useState<boolean>(false);
   const [longPressedDate, setLongPressedDate] = useState<string | null>(null);
   const [cashAdvances, setCashAdvances] = useState<CashAdvance[]>(() =>
-    readJSON<CashAdvance[]>('maid-cash-advances', [])
+    sanitizeCashAdvances(readJSON<unknown>('maid-cash-advances', []))
   );
   const [settlements, setSettlements] = useState<{ [monthStr: string]: number }>(() =>
-    readJSON<{ [monthStr: string]: number }>('maid-settlements', {})
+    sanitizeSettlements(readJSON<unknown>('maid-settlements', {}))
   );
   const [startDate, setStartDate] = useState<string>(() => {
-    return localStorage.getItem('maid-start-date') || '';
+    return sanitizeStartDate(localStorage.getItem('maid-start-date'));
   });
 
   // Configurable base salary and paid leaves per month
   const [baseSalary, setBaseSalary] = useState<number>(() => {
-    const saved = localStorage.getItem('maid-base-salary');
-    return saved ? Number(saved) : BASE_SALARY;
+    const saved = Number(localStorage.getItem('maid-base-salary'));
+    return Number.isFinite(saved) && saved >= 0 ? saved : BASE_SALARY;
   });
   const [freeAbsentsPerMonth, setFreeAbsentsPerMonth] = useState<number>(() => {
-    const saved = localStorage.getItem('maid-free-absents');
-    return saved ? Number(saved) : FREE_ABSENTS_PER_MONTH;
+    const saved = Number(localStorage.getItem('maid-free-absents'));
+    return Number.isFinite(saved) && saved >= 0 && saved <= 31 ? saved : FREE_ABSENTS_PER_MONTH;
   });
 
   // Local string inputs to ensure smooth backspacing/typing
@@ -114,6 +125,8 @@ const App: React.FC = () => {
   const [isSyncReady, setIsSyncReady] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncWriteError, setSyncWriteError] = useState<string | null>(null);
+  const pendingConfigSyncRef = useRef<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
   const [linkInput, setLinkInput] = useState<string>('');
   const [isDisconnecting, setIsDisconnecting] = useState<boolean>(false);
@@ -245,9 +258,9 @@ const App: React.FC = () => {
     localStorage.setItem('maid-start-date', startDate);
   }, [startDate]);
 
-  // 2. Make sure we have a valid syncCode on start
+  // 2. Make sure we have a valid syncCode on start (wait until onboarding finishes)
   useEffect(() => {
-    if (syncCode) return;
+    if (syncCode || showOnboarding) return;
     let cancelled = false;
     generateUniqueSyncCode().then((newCode) => {
       if (cancelled) return;
@@ -257,7 +270,7 @@ const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [syncCode]);
+  }, [syncCode, showOnboarding]);
 
   // 3. Firestore real-time listener to sync remote changes
   useEffect(() => {
@@ -265,81 +278,88 @@ const App: React.FC = () => {
 
     setIsSyncing(true);
     setSyncError(null);
+    setSyncWriteError(null);
 
-    const unsubscribe = subscribeToTracker(syncCode, (data) => {
-      setIsSyncing(false);
-      if (data) {
-        // Remote data exists. Conditionally update state only if different.
-        const remoteAtt = data.attendance || {};
-        const remoteSal = data.baseSalary ?? BASE_SALARY;
-        const remoteLeaves = data.freeAbsentsPerMonth ?? FREE_ABSENTS_PER_MONTH;
-        const remoteAdvances = data.cashAdvances || [];
-        const remoteSettlements = data.settlements || {};
-        const remoteStartDate = data.startDate || '';
+    const unsubscribe = subscribeToTracker(
+      syncCode,
+      (data) => {
+        setIsSyncing(false);
+        if (data) {
+          // Remote data exists. Sanitize and conditionally update state only if different.
+          const remoteAtt = sanitizeAttendance(data.attendance);
+          const remoteSal =
+            typeof data.baseSalary === 'number' && Number.isFinite(data.baseSalary) && data.baseSalary >= 0
+              ? data.baseSalary
+              : BASE_SALARY;
+          const remoteLeaves =
+            typeof data.freeAbsentsPerMonth === 'number' &&
+            Number.isFinite(data.freeAbsentsPerMonth) &&
+            data.freeAbsentsPerMonth >= 0 &&
+            data.freeAbsentsPerMonth <= 31
+              ? data.freeAbsentsPerMonth
+              : FREE_ABSENTS_PER_MONTH;
+          const remoteAdvances = sanitizeCashAdvances(data.cashAdvances);
+          const remoteSettlements = sanitizeSettlements(data.settlements);
+          const remoteStartDate = sanitizeStartDate(data.startDate);
 
-        setStartDate(prev => {
-          if (prev !== remoteStartDate) {
-            return remoteStartDate;
+          setStartDate(prev => (prev !== remoteStartDate ? remoteStartDate : prev));
+
+          setAttendance(prev =>
+            JSON.stringify(prev) !== JSON.stringify(remoteAtt) ? remoteAtt : prev
+          );
+
+          if (!pendingConfigSyncRef.current) {
+            setBaseSalary(prev => {
+              if (prev !== remoteSal) {
+                setSalaryInput(String(remoteSal));
+                return remoteSal;
+              }
+              return prev;
+            });
+
+            setFreeAbsentsPerMonth(prev => {
+              if (prev !== remoteLeaves) {
+                setLeavesInput(String(remoteLeaves));
+                return remoteLeaves;
+              }
+              return prev;
+            });
           }
-          return prev;
-        });
 
-        setAttendance(prev => {
-          if (JSON.stringify(prev) !== JSON.stringify(remoteAtt)) {
-            return remoteAtt;
-          }
-          return prev;
-        });
+          setCashAdvances(prev =>
+            JSON.stringify(prev) !== JSON.stringify(remoteAdvances) ? remoteAdvances : prev
+          );
 
-        setBaseSalary(prev => {
-          if (prev !== remoteSal) {
-            setSalaryInput(String(remoteSal));
-            return remoteSal;
-          }
-          return prev;
-        });
+          setSettlements(prev =>
+            JSON.stringify(prev) !== JSON.stringify(remoteSettlements) ? remoteSettlements : prev
+          );
 
-        setFreeAbsentsPerMonth(prev => {
-          if (prev !== remoteLeaves) {
-            setLeavesInput(String(remoteLeaves));
-            return remoteLeaves;
-          }
-          return prev;
-        });
-
-        setCashAdvances(prev => {
-          if (JSON.stringify(prev) !== JSON.stringify(remoteAdvances)) {
-            return remoteAdvances;
-          }
-          return prev;
-        });
-
-        setSettlements(prev => {
-          if (JSON.stringify(prev) !== JSON.stringify(remoteSettlements)) {
-            return remoteSettlements;
-          }
-          return prev;
-        });
-
-        setIsSyncReady(true);
-      } else {
-        // Document does not exist in Firestore yet (newly generated code).
-        // Save local state to Firestore as the starting source of truth.
-        saveTrackerData(syncCode, {
-          attendance,
-          baseSalary,
-          freeAbsentsPerMonth,
-          cashAdvances,
-          settlements,
-          startDate
-        }).then(() => {
           setIsSyncReady(true);
-        }).catch((err) => {
-          console.error("Error setting initial document:", err);
-          setIsSyncReady(true);
-        });
+        } else {
+          // Document does not exist in Firestore yet (newly generated code).
+          // Save local state to Firestore as the starting source of truth.
+          saveTrackerData(syncCode, {
+            attendance,
+            baseSalary,
+            freeAbsentsPerMonth,
+            cashAdvances,
+            settlements,
+            startDate
+          }).then((ok) => {
+            if (ok) {
+              setIsSyncReady(true);
+              setSyncWriteError(null);
+            } else {
+              setSyncWriteError('Unable to initialize cloud sync. Changes are saved locally.');
+            }
+          });
+        }
+      },
+      () => {
+        setIsSyncing(false);
+        setSyncWriteError('Cloud sync connection lost. Changes are saved locally.');
       }
-    });
+    );
 
     return () => unsubscribe();
   }, [syncCode]);
@@ -347,23 +367,16 @@ const App: React.FC = () => {
   // 4. Save settings configurations back to Firestore (debounced to avoid constant writing)
   useEffect(() => {
     if (!isSyncReady || !syncCode) return;
+    pendingConfigSyncRef.current = true;
 
-    const timer = setTimeout(() => {
-      updateConfig(syncCode, baseSalary, freeAbsentsPerMonth, startDate);
+    const timer = setTimeout(async () => {
+      const ok = await updateConfig(syncCode, baseSalary, freeAbsentsPerMonth, startDate);
+      pendingConfigSyncRef.current = false;
+      setSyncWriteError(ok ? null : 'Failed to sync settings to cloud. Saved locally.');
     }, 500);
 
     return () => clearTimeout(timer);
   }, [baseSalary, freeAbsentsPerMonth, startDate, isSyncReady, syncCode]);
-
-  useEffect(() => {
-    if (!isSyncReady || !syncCode) return;
-
-    const timer = setTimeout(() => {
-      saveTrackerData(syncCode, { settlements });
-    }, 500);
-
-    return () => clearTimeout(timer);
-  }, [settlements, isSyncReady, syncCode]);
 
   const handleSalaryInputChange = (val: string) => {
     setSalaryInput(val);
@@ -372,10 +385,11 @@ const App: React.FC = () => {
       return;
     }
     const num = parseInt(val, 10);
-    if (isNaN(num) || num < 0 || String(num) !== val.trim()) {
+    if (isNaN(num) || num < 0 || num > 100000000 || String(num) !== val.trim()) {
       setSalaryError('Please enter a valid positive integer.');
     } else {
       setSalaryError(null);
+      pendingConfigSyncRef.current = true;
       setBaseSalary(num);
     }
   };
@@ -387,10 +401,11 @@ const App: React.FC = () => {
       return;
     }
     const num = parseInt(val, 10);
-    if (isNaN(num) || num < 0 || String(num) !== val.trim()) {
-      setLeavesError('Please enter a valid positive integer.');
+    if (isNaN(num) || num < 0 || num > 31 || String(num) !== val.trim()) {
+      setLeavesError('Please enter an integer between 0 and 31.');
     } else {
       setLeavesError(null);
+      pendingConfigSyncRef.current = true;
       setFreeAbsentsPerMonth(num);
     }
   };
@@ -441,41 +456,47 @@ const App: React.FC = () => {
     setIsDisconnecting(false);
   };
 
-  const handleAddAdvance = (amount: number, date: string, description: string, type: 'ADVANCE' | 'PAYOUT' = 'ADVANCE') => {
+  const handleAddAdvance = async (amount: number, date: string, description: string, type: 'ADVANCE' | 'PAYOUT' = 'ADVANCE') => {
     const newAdvance: CashAdvance = {
       id: crypto.randomUUID(),
-      amount,
+      amount: roundCurrency(amount),
       date,
       description,
       type
     };
     setCashAdvances(prev => [...prev, newAdvance]);
     if (isSyncReady && syncCode) {
-      addCashAdvance(syncCode, newAdvance);
+      const ok = await addCashAdvance(syncCode, newAdvance);
+      setSyncWriteError(ok ? null : 'Failed to sync advance to cloud. Saved locally.');
     }
   };
 
-  const handleDeleteAdvance = (id: string) => {
+  const handleDeleteAdvance = async (id: string) => {
     const targetAdvance = cashAdvances.find(adv => adv.id === id);
     if (!targetAdvance) return;
     setCashAdvances(prev => prev.filter(adv => adv.id !== id));
     if (isSyncReady && syncCode) {
-      deleteCashAdvance(syncCode, id);
+      const ok = await deleteCashAdvance(syncCode, id);
+      setSyncWriteError(ok ? null : 'Failed to sync deletion to cloud. Saved locally.');
     }
   };
 
   // --- Handlers ---
-  const handlePrevMonth = () => {
-    setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() - 1, 1));
-  };
+  const handlePrevMonth = useCallback(() => {
+    setIsPastMonthUnlocked(false);
+    setCurrentDate(prev => new Date(prev.getFullYear(), prev.getMonth() - 1, 1));
+  }, []);
 
-  const handleNextMonth = () => {
-    setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() + 1, 1));
-  };
+  const handleNextMonth = useCallback(() => {
+    setIsPastMonthUnlocked(false);
+    setCurrentDate(prev => new Date(prev.getFullYear(), prev.getMonth() + 1, 1));
+  }, []);
 
-  const toggleAttendance = (dateStr: string) => {
-    if (isPastMonth) return;
-    
+  const isCalendarReadOnly = isPastMonth && !isPastMonthUnlocked;
+
+  const toggleAttendance = useCallback(async (dateStr: string) => {
+    if (isCalendarReadOnly) return;
+
     const current = attendance[dateStr] || 'UNMARKED';
     let next: AttendanceStatus = 'UNMARKED';
     if (current === 'UNMARKED') next = 'ABSENT';
@@ -493,9 +514,10 @@ const App: React.FC = () => {
     });
 
     if (isSyncReady && syncCode) {
-      updateSingleAttendance(syncCode, dateStr, next);
+      const ok = await updateSingleAttendance(syncCode, dateStr, next);
+      setSyncWriteError(ok ? null : 'Failed to sync attendance to cloud. Saved locally.');
     }
-  };
+  }, [isCalendarReadOnly, attendance, isSyncReady, syncCode]);
 
   const downloadCSV = (period: 'month' | 'year') => {
     const year = currentDate.getFullYear();
@@ -533,7 +555,7 @@ const App: React.FC = () => {
       if (rawStatus) {
         exportStatus = rawStatus === 'PRESENT' ? 'Present' : 'Absent';
         type = 'Manual';
-      } else if (loopDate <= todayNormalized) {
+      } else if (loopDate <= todayNormalized && `${y}-${m}` >= effectiveStartDate) {
         exportStatus = 'Present';
         type = 'Auto';
       }
@@ -549,7 +571,7 @@ const App: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.setAttribute("href", url);
-    link.setAttribute("download", `MaidAttendance_${period}_${year}_${period === 'month' ? MONTH_NAMES[month] : 'Full'}.csv`);
+    link.setAttribute("download", `Aide_Attendance_${period}_${year}_${period === 'month' ? MONTH_NAMES[month] : 'Full'}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -576,8 +598,11 @@ const App: React.FC = () => {
 
   const outstandingBalance = balanceInfo.outstandingBalance;
   const currentMonthPayouts = balanceInfo.currentMonthPayouts;
+  const effectiveCurrentMonthPayouts = balanceInfo.effectiveCurrentMonthPayouts;
   const remainingOutstanding = roundCurrency(Math.max(0, outstandingBalance - currentMonthPayouts));
   const unsettledMonths = balanceInfo.unsettledMonths;
+  const earliestUnsettledNetDue = balanceInfo.earliestUnsettledNetDue;
+  const earliestUnsettledRawDue = balanceInfo.earliestUnsettledRawDue;
 
   const earliestUnsettledMonth = useMemo(() => {
     return unsettledMonths[0] || null;
@@ -588,48 +613,32 @@ const App: React.FC = () => {
     setPartialPaidInput('');
   }, [earliestUnsettledMonth]);
 
-  const earliestUnsettledNetDue = useMemo(() => {
-    if (!earliestUnsettledMonth) return 0;
-    const [yr, mth] = earliestUnsettledMonth.split('-').map(Number);
-    const date = new Date(yr, mth - 1, 1);
-    const mStats = calculateMonthStats(date, attendance, baseSalary, freeAbsentsPerMonth, actualToday, effectiveStartDate);
-    const chain = calculateBalancesChain(date, attendance, cashAdvances, settlements, baseSalary, freeAbsentsPerMonth, actualToday, effectiveStartDate);
-    const prefix = earliestUnsettledMonth;
-    const mAdvances = cashAdvances
-      .filter(adv => adv.date.startsWith(prefix) && (!adv.type || adv.type === 'ADVANCE'))
-      .reduce((sum, adv) => sum + adv.amount, 0);
-    const mPayouts = cashAdvances
-      .filter(adv => adv.date.startsWith(prefix) && adv.type === 'PAYOUT')
-      .reduce((sum, adv) => sum + adv.amount, 0);
-
-    return roundCurrency(Math.max(0, Math.round(mStats.finalSalary) - mAdvances + chain.outstandingBalance - mPayouts));
-  }, [earliestUnsettledMonth, attendance, cashAdvances, settlements, baseSalary, freeAbsentsPerMonth, actualToday, effectiveStartDate]);
+  const persistSettlement = useCallback(async (monthKey: string, amount: number) => {
+    const cleanAmount = roundCurrency(Math.max(0, amount));
+    const nextSettlements = { ...settlements, [monthKey]: cleanAmount };
+    setSettlements(nextSettlements);
+    if (isSyncReady && syncCode) {
+      const ok = await saveTrackerData(syncCode, { settlements: nextSettlements });
+      setSyncWriteError(ok ? null : 'Failed to sync settlement to cloud. Saved locally.');
+    }
+  }, [settlements, isSyncReady, syncCode]);
 
   const handleSettleFully = () => {
     if (!earliestUnsettledMonth) return;
-    setSettlements(prev => ({
-      ...prev,
-      [earliestUnsettledMonth]: earliestUnsettledNetDue
-    }));
+    persistSettlement(earliestUnsettledMonth, earliestUnsettledNetDue);
   };
 
   const handleSettleZero = () => {
     if (!earliestUnsettledMonth) return;
-    setSettlements(prev => ({
-      ...prev,
-      [earliestUnsettledMonth]: 0
-    }));
+    persistSettlement(earliestUnsettledMonth, 0);
   };
 
   const handleSettlePartial = (e: React.FormEvent) => {
     e.preventDefault();
     if (!earliestUnsettledMonth) return;
-    const amt = parseInt(partialPaidInput, 10);
-    if (isNaN(amt) || amt < 0) return;
-    setSettlements(prev => ({
-      ...prev,
-      [earliestUnsettledMonth]: amt
-    }));
+    const amt = parseFloat(partialPaidInput);
+    if (!Number.isFinite(amt) || amt < 0) return;
+    persistSettlement(earliestUnsettledMonth, amt);
     setPartialPaidInput('');
     setShowPartialInput(false);
   };
@@ -641,14 +650,18 @@ const App: React.FC = () => {
     const monthStr = String(month).padStart(2, '0');
     const prefix = `${year}-${monthStr}`;
 
-    return cashAdvances
-      .filter(adv => adv.date.startsWith(prefix) && (!adv.type || adv.type === 'ADVANCE'))
-      .reduce((sum, adv) => sum + adv.amount, 0);
+    return roundCurrency(
+      cashAdvances
+        .filter(adv => adv.date.startsWith(prefix) && (!adv.type || adv.type === 'ADVANCE'))
+        .reduce((sum, adv) => sum + adv.amount, 0)
+    );
   }, [cashAdvances, currentDate]);
 
   const netPayable = useMemo(() => {
-    return roundCurrency(Math.max(0, Math.round(stats.finalSalary) - totalMonthlyCashAdvances + outstandingBalance - currentMonthPayouts));
-  }, [stats.finalSalary, totalMonthlyCashAdvances, outstandingBalance, currentMonthPayouts]);
+    return roundCurrency(
+      Math.max(0, Math.round(stats.finalSalary) - totalMonthlyCashAdvances + outstandingBalance - effectiveCurrentMonthPayouts)
+    );
+  }, [stats.finalSalary, totalMonthlyCashAdvances, outstandingBalance, effectiveCurrentMonthPayouts]);
 
 
   // --- Render ---
@@ -704,7 +717,23 @@ const App: React.FC = () => {
       </nav>
 
       <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8 print:hidden">
-        
+
+        {syncWriteError && (
+          <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl px-4 py-3 text-xs font-medium text-amber-800 dark:text-amber-200 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>{syncWriteError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSyncWriteError(null)}
+              className="text-amber-700 dark:text-amber-300 hover:underline font-bold cursor-pointer shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {earliestUnsettledMonth && (
           <div className="bg-indigo-600 dark:bg-indigo-900 border border-indigo-500/30 rounded-2xl shadow-lg p-5 text-white flex flex-col md:flex-row md:items-center md:justify-between gap-4 animate-fade-in print:hidden">
             <div className="flex items-start gap-3">
@@ -715,14 +744,27 @@ const App: React.FC = () => {
                 <h4 className="text-sm sm:text-base font-bold tracking-tight">
                   {MONTH_NAMES[Number(earliestUnsettledMonth.split('-')[1]) - 1]} {earliestUnsettledMonth.split('-')[0]} is closed.
                 </h4>
-                <p className="text-xs text-indigo-100 leading-relaxed font-medium">
-                  Did you pay the worker their net due of <span className="font-bold text-white font-mono bg-indigo-700/40 px-1.5 py-0.5 rounded">₹{earliestUnsettledNetDue.toLocaleString()}</span>?
-                </p>
+                {earliestUnsettledRawDue < 0 ? (
+                  <p className="text-xs text-indigo-100 leading-relaxed font-medium">
+                    Advances exceeded earned pay by <span className="font-bold text-white font-mono bg-indigo-700/40 px-1.5 py-0.5 rounded">₹{Math.abs(earliestUnsettledRawDue).toLocaleString()}</span>. Carry forward as an advance deduction?
+                  </p>
+                ) : (
+                  <p className="text-xs text-indigo-100 leading-relaxed font-medium">
+                    Did you pay the worker their net due of <span className="font-bold text-white font-mono bg-indigo-700/40 px-1.5 py-0.5 rounded">₹{earliestUnsettledNetDue.toLocaleString()}</span>?
+                  </p>
+                )}
               </div>
             </div>
             
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
-              {!showPartialInput ? (
+              {earliestUnsettledRawDue < 0 ? (
+                <button
+                  onClick={handleSettleZero}
+                  className="px-4 py-2 bg-white hover:bg-slate-50 text-indigo-700 font-bold rounded-xl text-xs transition-colors cursor-pointer shadow-xs"
+                >
+                  Carry Forward Deduction
+                </button>
+              ) : !showPartialInput ? (
                 <>
                   <button
                     onClick={handleSettleFully}
@@ -751,6 +793,7 @@ const App: React.FC = () => {
                       type="number"
                       required
                       min="0"
+                      step="any"
                       placeholder="Amount paid"
                       value={partialPaidInput}
                       onChange={(e) => setPartialPaidInput(e.target.value)}
@@ -810,15 +853,25 @@ const App: React.FC = () => {
                             <span>Print Slip</span>
                           </button>
                           <button
+                            disabled={
+                              `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, '0')}` >
+                                `${actualToday.getFullYear()}-${String(actualToday.getMonth() + 1).padStart(2, '0')}` ||
+                              `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, '0')}` <
+                                effectiveStartDate
+                            }
                             onClick={() => {
-                              const today = new Date();
-                              const y = today.getFullYear();
-                              const m = String(today.getMonth() + 1).padStart(2, '0');
-                              const d = String(today.getDate()).padStart(2, '0');
-                              setLongPressedDate(`${y}-${m}-${d}`);
+                              const viewYear = currentDate.getFullYear();
+                              const viewMonth = currentDate.getMonth();
+                              const viewKey = `${viewYear}-${String(viewMonth + 1).padStart(2, '0')}`;
+                              const todayKey = `${actualToday.getFullYear()}-${String(actualToday.getMonth() + 1).padStart(2, '0')}`;
+                              const day =
+                                viewKey === todayKey
+                                  ? actualToday.getDate()
+                                  : new Date(viewYear, viewMonth + 1, 0).getDate();
+                              setLongPressedDate(`${viewKey}-${String(day).padStart(2, '0')}`);
                               setIsActionsOpen(false);
                             }}
-                            className="w-full flex items-center gap-2.5 px-4 py-2.5 text-xs sm:text-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/50 text-left transition-colors cursor-pointer font-medium font-semibold"
+                            className="w-full flex items-center gap-2.5 px-4 py-2.5 text-xs sm:text-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/50 disabled:opacity-40 disabled:cursor-not-allowed text-left transition-colors cursor-pointer font-semibold"
                           >
                             <Banknote className="w-4 h-4 text-amber-500 dark:text-amber-400" />
                             <span>Record Advance / Payout</span>
@@ -872,13 +925,13 @@ const App: React.FC = () => {
                 colorClass="bg-emerald-500 text-emerald-600"
                 subtext={
                   outstandingBalance > 0
-                    ? currentMonthPayouts > 0
+                    ? effectiveCurrentMonthPayouts > 0
                       ? remainingOutstanding > 0
-                        ? `Inc. ₹${remainingOutstanding.toLocaleString()} net carry (-₹${currentMonthPayouts.toLocaleString()} paid)`
+                        ? `Inc. ₹${remainingOutstanding.toLocaleString()} net carry (-₹${effectiveCurrentMonthPayouts.toLocaleString()} paid)`
                         : `Prev. carry of ₹${outstandingBalance.toLocaleString()} fully paid`
                       : `Inc. ₹${outstandingBalance.toLocaleString()} carry`
-                    : currentMonthPayouts > 0
-                    ? `-₹${currentMonthPayouts.toLocaleString()} payout`
+                    : outstandingBalance < 0
+                    ? `Net of -₹${Math.abs(outstandingBalance).toLocaleString()} prev. excess advance`
                     : "Accrued minus advances"
                 }
             />
@@ -900,9 +953,19 @@ const App: React.FC = () => {
                 <div className="flex items-center gap-2">
                     <h3 className="text-lg font-semibold text-slate-800 dark:text-white">Attendance Register</h3>
                     {isPastMonth ? (
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 border border-rose-100 dark:border-rose-900/50 shadow-xs">
-                        <Lock className="w-3 h-3" /> Closed & Saved
-                      </span>
+                      <>
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 border border-rose-100 dark:border-rose-900/50 shadow-xs">
+                          {isPastMonthUnlocked ? <Unlock className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
+                          {isPastMonthUnlocked ? 'Unlocked for Edit' : 'Closed & Saved'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setIsPastMonthUnlocked(prev => !prev)}
+                          className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                        >
+                          {isPastMonthUnlocked ? 'Lock' : 'Unlock'}
+                        </button>
+                      </>
                     ) : (
                       <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-100 dark:border-emerald-900/50 shadow-xs">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> Active
@@ -910,7 +973,7 @@ const App: React.FC = () => {
                     )}
                 </div>
                 <span className="text-sm text-slate-500 dark:text-slate-400">
-                    {isPastMonth ? "Historical records are read-only" : "Tap day to toggle status"}
+                    {isCalendarReadOnly ? "Historical records are read-only" : "Tap day to toggle status"}
                 </span>
              </div>
              <AttendanceCalendar 
@@ -921,7 +984,7 @@ const App: React.FC = () => {
                 attendance={attendance}
                 onDateClick={toggleAttendance}
                 onDateLongPress={setLongPressedDate}
-                isReadOnly={isPastMonth}
+                isReadOnly={isCalendarReadOnly}
                 effectiveStartDate={effectiveStartDate}
              />
           </div>
@@ -971,10 +1034,17 @@ const App: React.FC = () => {
                       </div>
                     )}
 
-                    {currentMonthPayouts > 0 && (
+                    {outstandingBalance < 0 && (
+                      <div className="flex justify-between text-amber-600 dark:text-amber-400 font-semibold">
+                        <span>Prev. Excess Advance</span>
+                        <span className="font-medium">-₹{Math.abs(outstandingBalance).toLocaleString()}</span>
+                      </div>
+                    )}
+
+                    {effectiveCurrentMonthPayouts > 0 && (
                       <div className="flex justify-between text-emerald-600 dark:text-emerald-400 font-semibold">
                         <span>Outstanding Balance Paid</span>
-                        <span className="font-medium">-₹{currentMonthPayouts.toLocaleString()}</span>
+                        <span className="font-medium">-₹{effectiveCurrentMonthPayouts.toLocaleString()}</span>
                       </div>
                     )}
                     
@@ -1004,7 +1074,9 @@ const App: React.FC = () => {
           netPayable={netPayable}
           freeAbsentsPerMonth={freeAbsentsPerMonth}
           outstandingBalance={outstandingBalance}
-          currentMonthPayouts={currentMonthPayouts}
+          currentMonthPayouts={effectiveCurrentMonthPayouts}
+          actualToday={actualToday}
+          effectiveStartDate={effectiveStartDate}
         />
       </React.Suspense>
 
@@ -1032,7 +1104,7 @@ const App: React.FC = () => {
               {/* Header */}
               <div className="px-6 py-5 bg-slate-50 dark:bg-slate-950/40 border-b border-slate-100 dark:border-slate-850 flex items-center justify-between">
                 <div className="flex items-center gap-2">
-                  <Settings className="w-5 h-5 text-indigo-600 dark:text-indigo-400 animate-[spin_4s_linear_infinite]" />
+                  <Settings className={`w-5 h-5 text-indigo-600 dark:text-indigo-400 ${isSettingsOpen ? 'animate-[spin_4s_linear_infinite]' : ''}`} />
                   <div className="flex items-center gap-2">
                     <h2 className="text-lg font-bold text-slate-800 dark:text-white">Configurations & Sync</h2>
                     <span className="px-1.5 py-0.5 text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 border border-indigo-100 dark:border-indigo-900 rounded-md">
@@ -1104,6 +1176,11 @@ const App: React.FC = () => {
                       <p>• Daily rate: <code className="font-mono text-indigo-600 dark:text-indigo-400">₹Salary / Days</code> (₹{baseSalary.toLocaleString()} / {stats.totalDays} = ₹{stats.dailyRate.toFixed(2)}/day).</p>
                       <p>• Days until today are assumed <span className="font-semibold text-emerald-600 dark:text-emerald-400">Present</span> by default.</p>
                       <p>• Up to <span className="font-semibold text-slate-800 dark:text-slate-200">{freeAbsentsPerMonth} days</span> of marked absences are fully paid leaves.</p>
+                      {(unsettledMonths.length > 0 || Object.keys(settlements).length > 0) && (
+                        <p className="text-amber-600 dark:text-amber-400 pt-1">
+                          Note: Changing salary or leave policy recalculates all unsettled historical months.
+                        </p>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1287,6 +1364,8 @@ const App: React.FC = () => {
             dateStr={longPressedDate}
             cashAdvances={cashAdvances}
             outstandingBalance={remainingOutstanding}
+            today={actualToday}
+            effectiveStartDate={effectiveStartDate}
             onClose={() => setLongPressedDate(null)}
             onAddAdvance={handleAddAdvance}
             onDeleteAdvance={handleDeleteAdvance}

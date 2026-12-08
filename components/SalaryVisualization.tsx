@@ -6,7 +6,7 @@ interface SalaryVisualizationProps {
   freeAbsentsPerMonth: number;
 }
 
-export const SalaryVisualization: React.FC<SalaryVisualizationProps> = ({ stats, freeAbsentsPerMonth }) => {
+export const SalaryVisualization: React.FC<SalaryVisualizationProps> = React.memo(({ stats, freeAbsentsPerMonth }) => {
   const { totalDays, daysWorked, absentDays, deductibleAbsents } = stats;
   
   const paidLeaves = Math.min(absentDays, freeAbsentsPerMonth);
@@ -123,4 +123,4 @@ export const SalaryVisualization: React.FC<SalaryVisualizationProps> = ({ stats,
       </div>
     </div>
   );
-};
+});

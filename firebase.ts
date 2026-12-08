@@ -42,23 +42,25 @@ export function generateSyncCode(): string {
   return `MP-${randomPart(4)}-${randomPart(4)}-${randomPart(4)}`;
 }
 
-// Saves/updates tracker data to Firestore (used for initialization)
-export async function saveTrackerData(syncCode: string, data: Partial<TrackerData>) {
-  if (!syncCode) return;
+// Saves/updates tracker data to Firestore (used for initialization and settlements)
+export async function saveTrackerData(syncCode: string, data: Partial<TrackerData>): Promise<boolean> {
+  if (!syncCode) return false;
   const docRef = doc(db, 'trackers', syncCode.toUpperCase().trim());
   try {
     await setDoc(docRef, {
       ...data,
       updatedAt: serverTimestamp()
     }, { merge: true });
+    return true;
   } catch (error) {
     console.error('Error saving tracker data to Firestore:', error);
+    return false;
   }
 }
 
 // Granularly updates a single date's attendance status to prevent concurrency issues
-export async function updateSingleAttendance(syncCode: string, dateStr: string, status: AttendanceStatus) {
-  if (!syncCode) return;
+export async function updateSingleAttendance(syncCode: string, dateStr: string, status: AttendanceStatus): Promise<boolean> {
+  if (!syncCode) return false;
   const docRef = doc(db, 'trackers', syncCode.toUpperCase().trim());
   try {
     if (status === 'UNMARKED') {
@@ -72,29 +74,33 @@ export async function updateSingleAttendance(syncCode: string, dateStr: string, 
         updatedAt: serverTimestamp()
       });
     }
+    return true;
   } catch (error) {
     console.error('Error updating attendance in Firestore:', error);
+    return false;
   }
 }
 
 // Appends a cash advance using arrayUnion
-export async function addCashAdvance(syncCode: string, advance: CashAdvance) {
-  if (!syncCode) return;
+export async function addCashAdvance(syncCode: string, advance: CashAdvance): Promise<boolean> {
+  if (!syncCode) return false;
   const docRef = doc(db, 'trackers', syncCode.toUpperCase().trim());
   try {
     await updateDoc(docRef, {
       cashAdvances: arrayUnion(advance),
       updatedAt: serverTimestamp()
     });
+    return true;
   } catch (error) {
     console.error('Error adding cash advance in Firestore:', error);
+    return false;
   }
 }
 
 // Removes a specific cash advance by id (arrayRemove requires exact object
 // equality, which can drift; matching by id is robust to that drift)
-export async function deleteCashAdvance(syncCode: string, advanceId: string) {
-  if (!syncCode) return;
+export async function deleteCashAdvance(syncCode: string, advanceId: string): Promise<boolean> {
+  if (!syncCode) return false;
   const docRef = doc(db, 'trackers', syncCode.toUpperCase().trim());
   try {
     await runTransaction(db, async (transaction) => {
@@ -107,14 +113,16 @@ export async function deleteCashAdvance(syncCode: string, advanceId: string) {
         updatedAt: serverTimestamp()
       });
     });
+    return true;
   } catch (error) {
     console.error('Error deleting cash advance in Firestore:', error);
+    return false;
   }
 }
 
 // Updates tracker configuration (salary, leave policy, start date)
-export async function updateConfig(syncCode: string, baseSalary: number, freeAbsentsPerMonth: number, startDate?: string) {
-  if (!syncCode) return;
+export async function updateConfig(syncCode: string, baseSalary: number, freeAbsentsPerMonth: number, startDate?: string): Promise<boolean> {
+  if (!syncCode) return false;
   const docRef = doc(db, 'trackers', syncCode.toUpperCase().trim());
   try {
     const updates: any = {
@@ -126,13 +134,19 @@ export async function updateConfig(syncCode: string, baseSalary: number, freeAbs
       updates.startDate = startDate;
     }
     await updateDoc(docRef, updates);
+    return true;
   } catch (error) {
     console.error('Error updating settings in Firestore:', error);
+    return false;
   }
 }
 
 // Subscribes to real-time updates for a sync code
-export function subscribeToTracker(syncCode: string, onUpdate: (data: TrackerData | null) => void) {
+export function subscribeToTracker(
+  syncCode: string,
+  onUpdate: (data: TrackerData | null) => void,
+  onError?: (error: unknown) => void
+) {
   if (!syncCode) return () => {};
   const docRef = doc(db, 'trackers', syncCode.toUpperCase().trim());
   
@@ -144,6 +158,7 @@ export function subscribeToTracker(syncCode: string, onUpdate: (data: TrackerDat
     }
   }, (error) => {
     console.error('Error listening to tracker data:', error);
+    onError?.(error);
   });
 }
 

@@ -4,7 +4,64 @@ import { AttendanceRecord, MonthStats, CashAdvance } from './types';
  * Rounds a monetary value to 2 decimal places to avoid IEEE-754 floating-point drift.
  */
 export function roundCurrency(value: number): number {
+  if (!Number.isFinite(value)) return 0;
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+const DATE_YYYY_MM_DD_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MONTH_YYYY_MM_RE = /^\d{4}-\d{2}$/;
+
+export function sanitizeAttendance(raw: unknown): AttendanceRecord {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean: AttendanceRecord = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (DATE_YYYY_MM_DD_RE.test(key) && (val === 'PRESENT' || val === 'ABSENT' || val === 'UNMARKED')) {
+      clean[key] = val;
+    }
+  }
+  return clean;
+}
+
+export function sanitizeCashAdvances(raw: unknown): CashAdvance[] {
+  if (!Array.isArray(raw)) return [];
+  const clean: CashAdvance[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.id === 'string' &&
+      rec.id.length > 0 &&
+      typeof rec.amount === 'number' &&
+      Number.isFinite(rec.amount) &&
+      rec.amount > 0 &&
+      typeof rec.date === 'string' &&
+      DATE_YYYY_MM_DD_RE.test(rec.date)
+    ) {
+      clean.push({
+        id: rec.id,
+        amount: roundCurrency(rec.amount),
+        date: rec.date,
+        description: typeof rec.description === 'string' ? rec.description : '',
+        type: rec.type === 'PAYOUT' ? 'PAYOUT' : 'ADVANCE',
+      });
+    }
+  }
+  return clean;
+}
+
+export function sanitizeSettlements(raw: unknown): { [monthStr: string]: number } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean: { [monthStr: string]: number } = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (MONTH_YYYY_MM_RE.test(key) && typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      clean[key] = roundCurrency(val);
+    }
+  }
+  return clean;
+}
+
+export function sanitizeStartDate(raw: unknown): string {
+  return typeof raw === 'string' && MONTH_YYYY_MM_RE.test(raw) ? raw : '';
 }
 
 /**
@@ -161,7 +218,7 @@ export function calculateMonthStats(
 
 /**
  * Calculates outstanding balances carried forward, target month's payouts,
- * and identifies any unsettled past months.
+ * and identifies any unsettled past months in a single O(M + A) pass.
  */
 export function calculateBalancesChain(
   targetDate: Date,
@@ -173,24 +230,30 @@ export function calculateBalancesChain(
   actualToday: Date,
   effectiveStartDate: string
 ): {
-  outstandingBalance: number; // Carried over into the target month
+  outstandingBalance: number; // Carried over into the target month (can be negative on excess advance/overpayment)
   currentMonthPayouts: number; // Total PAYOUT transactions recorded in target month
+  effectiveCurrentMonthPayouts: number; // Target month PAYOUTs capped to positive outstandingBalance
   unsettledMonths: string[]; // List of YYYY-MM keys of all past months that are unsettled
+  earliestUnsettledNetDue: number; // Net due (>= 0) for unsettledMonths[0], or 0 if none
+  earliestUnsettledRawDue: number; // Signed net due for unsettledMonths[0] (negative = excess advance)
 } {
   const targetYear = targetDate.getFullYear();
   const targetMonth = targetDate.getMonth(); // 0-indexed
 
   const allMonthKeysSet = new Set<string>();
-  
+  const monthlyTotals = new Map<string, { advances: number; payouts: number }>();
+
   // Fill all months from effectiveStartDate up to targetMonth
-  const [firstYear, firstMonth] = effectiveStartDate.split('-').map(Number);
-  let tempDate = new Date(firstYear, firstMonth - 1, 1);
-  const stopDate = new Date(targetYear, targetMonth, 1);
-  while (tempDate < stopDate) {
-    const yr = tempDate.getFullYear();
-    const mth = String(tempDate.getMonth() + 1).padStart(2, '0');
-    allMonthKeysSet.add(`${yr}-${mth}`);
-    tempDate.setMonth(tempDate.getMonth() + 1);
+  if (MONTH_YYYY_MM_RE.test(effectiveStartDate)) {
+    const [firstYear, firstMonth] = effectiveStartDate.split('-').map(Number);
+    let tempDate = new Date(firstYear, firstMonth - 1, 1);
+    const stopDate = new Date(targetYear, targetMonth, 1);
+    while (tempDate < stopDate) {
+      const yr = tempDate.getFullYear();
+      const mth = String(tempDate.getMonth() + 1).padStart(2, '0');
+      allMonthKeysSet.add(`${yr}-${mth}`);
+      tempDate.setMonth(tempDate.getMonth() + 1);
+    }
   }
 
   // Add other months with actual data, only if they are >= effectiveStartDate
@@ -204,12 +267,21 @@ export function calculateBalancesChain(
     }
   });
 
+  // Pre-group cash advances and payouts by month in one O(A) pass
   cashAdvances.forEach(adv => {
+    if (!adv || typeof adv.date !== 'string') return;
     const parts = adv.date.split('-');
     if (parts.length >= 2) {
       const monthKey = `${parts[0]}-${parts[1]}`;
       if (monthKey >= effectiveStartDate) {
         allMonthKeysSet.add(monthKey);
+        const entry = monthlyTotals.get(monthKey) || { advances: 0, payouts: 0 };
+        if (adv.type === 'PAYOUT') {
+          entry.payouts = roundCurrency(entry.payouts + adv.amount);
+        } else {
+          entry.advances = roundCurrency(entry.advances + adv.amount);
+        }
+        monthlyTotals.set(monthKey, entry);
       }
     }
   });
@@ -228,6 +300,8 @@ export function calculateBalancesChain(
   let runningOutstanding = 0;
   const unsettledMonths: string[] = [];
   let currentMonthPayouts = 0;
+  let earliestUnsettledNetDue = 0;
+  let earliestUnsettledRawDue = 0;
 
   const targetMonthStr = `${targetYear}-${String(targetMonth + 1).padStart(2, '0')}`;
 
@@ -236,23 +310,15 @@ export function calculateBalancesChain(
     const month0Indexed = month1Indexed - 1;
     const currentLoopDate = new Date(year, month0Indexed, 1);
 
-    // Sum payouts and advances for this month loop
-    const monthAdvances = cashAdvances.filter(adv => adv.date.startsWith(monthStr));
-    const totalAdvances = roundCurrency(
-      monthAdvances
-        .filter(adv => !adv.type || adv.type === 'ADVANCE')
-        .reduce((sum, adv) => sum + adv.amount, 0)
-    );
-    const totalPayouts = roundCurrency(
-      monthAdvances
-        .filter(adv => adv.type === 'PAYOUT')
-        .reduce((sum, adv) => sum + adv.amount, 0)
-    );
+    const totals = monthlyTotals.get(monthStr);
+    const totalAdvances = totals ? totals.advances : 0;
+    const totalPayouts = totals ? totals.payouts : 0;
 
-    if (monthStr === targetMonthStr) {
-      currentMonthPayouts = totalPayouts;
-      // We do not add the target month's own stats to runningOutstanding yet, 
-      // because target month is currently active/selected.
+    if (monthStr >= targetMonthStr) {
+      if (monthStr === targetMonthStr) {
+        currentMonthPayouts = totalPayouts;
+      }
+      // Do not process targetMonthStr or any future months beyond it
       break;
     }
 
@@ -260,26 +326,39 @@ export function calculateBalancesChain(
     // Calculate stats for this past month (rounded to match UI & settlement totals)
     const stats = calculateMonthStats(currentLoopDate, attendance, baseSalary, freeAbsentsPerMonth, actualToday, effectiveStartDate);
     const grossAccrued = Math.round(stats.finalSalary);
-    
+
+    // Prevent an orphaned payout from exceeding positive carried-forward debt
+    const appliedPayouts = roundCurrency(Math.min(Math.max(0, runningOutstanding), totalPayouts));
+
     // Total due at the end of this past month
-    const totalDue = grossAccrued - totalAdvances + runningOutstanding - totalPayouts;
+    const totalDue = roundCurrency(grossAccrued - totalAdvances + runningOutstanding - appliedPayouts);
 
     // Check settlement
     const isSettled = settlements && (monthStr in settlements);
     const settledAmount = isSettled ? (settlements[monthStr] ?? 0) : 0;
 
     if (!isSettled) {
-      // It's unsettled. Add to list of unsettled months.
+      if (unsettledMonths.length === 0) {
+        earliestUnsettledRawDue = totalDue;
+        earliestUnsettledNetDue = roundCurrency(Math.max(0, totalDue));
+      }
       unsettledMonths.push(monthStr);
     }
 
-    // Compute outstanding carried forward to the next month in the chain
-    runningOutstanding = roundCurrency(Math.max(0, totalDue - settledAmount));
+    // Carry forward unpaid due (or negative balance on excess advance / overpayment)
+    runningOutstanding = roundCurrency(totalDue - settledAmount);
   }
+
+  const effectiveCurrentMonthPayouts = roundCurrency(
+    Math.min(Math.max(0, runningOutstanding), currentMonthPayouts)
+  );
 
   return {
     outstandingBalance: runningOutstanding,
     currentMonthPayouts,
-    unsettledMonths
+    effectiveCurrentMonthPayouts,
+    unsettledMonths,
+    earliestUnsettledNetDue,
+    earliestUnsettledRawDue,
   };
 }

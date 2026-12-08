@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { X, Banknote, Trash2, Plus, AlertCircle, Calendar } from 'lucide-react';
 import { CashAdvance } from '../types';
 import { roundCurrency } from '../utils';
@@ -7,6 +7,8 @@ interface QuickCashAdvanceModalProps {
   dateStr: string; // YYYY-MM-DD
   cashAdvances: CashAdvance[];
   outstandingBalance: number;
+  today: Date;
+  effectiveStartDate: string;
   onClose: () => void;
   onAddAdvance: (amount: number, date: string, description: string, type: 'ADVANCE' | 'PAYOUT') => void;
   onDeleteAdvance: (id: string) => void;
@@ -16,6 +18,8 @@ export const QuickCashAdvanceModal: React.FC<QuickCashAdvanceModalProps> = ({
   dateStr,
   cashAdvances,
   outstandingBalance,
+  today,
+  effectiveStartDate,
   onClose,
   onAddAdvance,
   onDeleteAdvance,
@@ -25,10 +29,12 @@ export const QuickCashAdvanceModal: React.FC<QuickCashAdvanceModalProps> = ({
   const [txType, setTxType] = useState<'ADVANCE' | 'PAYOUT'>('ADVANCE');
   const [error, setError] = useState<string | null>(null);
   const [isClosing, setIsClosing] = useState<boolean>(false);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const handleClose = () => {
+    if (isClosing) return;
     setIsClosing(true);
-    setTimeout(() => {
+    closeTimerRef.current = setTimeout(() => {
       onClose();
     }, 200); // match 0.2s duration of fade-out / zoom-out
   };
@@ -38,7 +44,10 @@ export const QuickCashAdvanceModal: React.FC<QuickCashAdvanceModalProps> = ({
       if (e.key === 'Escape') handleClose();
     };
     document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
   }, []);
 
   const maxAllowedPayout = roundCurrency(outstandingBalance);
@@ -70,12 +79,33 @@ export const QuickCashAdvanceModal: React.FC<QuickCashAdvanceModalProps> = ({
     return cashAdvances.filter((adv) => adv.date === dateStr);
   }, [cashAdvances, dateStr]);
 
+  const todayStr = useMemo(() => {
+    const y = today.getFullYear();
+    const m = String(today.getMonth() + 1).padStart(2, '0');
+    const d = String(today.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }, [today]);
+
+  const isFutureDate = dateStr > todayStr;
+  const isBeforeStart = dateStr.slice(0, 7) < effectiveStartDate;
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isClosing) return;
     setError(null);
 
-    const parsedAmount = parseFloat(amount);
-    if (isNaN(parsedAmount) || parsedAmount <= 0) {
+    if (isFutureDate) {
+      setError('Cannot record advances or payouts on a future date.');
+      return;
+    }
+
+    if (isBeforeStart) {
+      setError('Cannot record advances or payouts before your tracker start month.');
+      return;
+    }
+
+    const parsedAmount = roundCurrency(parseFloat(amount));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
       setError(txType === 'PAYOUT' ? 'Please enter a valid payout amount.' : 'Please enter a valid cash advance amount.');
       return;
     }
@@ -252,7 +282,8 @@ export const QuickCashAdvanceModal: React.FC<QuickCashAdvanceModalProps> = ({
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold shadow-2xs hover:scale-[1.02] active:scale-[0.98] transition-all cursor-pointer flex items-center gap-1"
+                disabled={isClosing || isFutureDate || isBeforeStart}
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-slate-800 dark:disabled:text-slate-600 text-white rounded-lg text-xs font-semibold shadow-2xs hover:scale-[1.02] active:scale-[0.98] disabled:scale-100 transition-all cursor-pointer disabled:cursor-not-allowed flex items-center gap-1"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>{txType === 'PAYOUT' ? 'Add Payout' : 'Add Advance'}</span>
