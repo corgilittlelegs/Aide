@@ -1,6 +1,13 @@
 import { AttendanceRecord, MonthStats, CashAdvance } from './types';
 
 /**
+ * Rounds a monetary value to 2 decimal places to avoid IEEE-754 floating-point drift.
+ */
+export function roundCurrency(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+/**
  * Safely reads and parses a JSON value from localStorage, falling back to
  * `fallback` if the key is absent or the stored value is corrupt.
  */
@@ -231,12 +238,16 @@ export function calculateBalancesChain(
 
     // Sum payouts and advances for this month loop
     const monthAdvances = cashAdvances.filter(adv => adv.date.startsWith(monthStr));
-    const totalAdvances = monthAdvances
-      .filter(adv => !adv.type || adv.type === 'ADVANCE')
-      .reduce((sum, adv) => sum + adv.amount, 0);
-    const totalPayouts = monthAdvances
-      .filter(adv => adv.type === 'PAYOUT')
-      .reduce((sum, adv) => sum + adv.amount, 0);
+    const totalAdvances = roundCurrency(
+      monthAdvances
+        .filter(adv => !adv.type || adv.type === 'ADVANCE')
+        .reduce((sum, adv) => sum + adv.amount, 0)
+    );
+    const totalPayouts = roundCurrency(
+      monthAdvances
+        .filter(adv => adv.type === 'PAYOUT')
+        .reduce((sum, adv) => sum + adv.amount, 0)
+    );
 
     if (monthStr === targetMonthStr) {
       currentMonthPayouts = totalPayouts;
@@ -246,9 +257,9 @@ export function calculateBalancesChain(
     }
 
     // This is a past month relative to the target month.
-    // Calculate stats for this past month
+    // Calculate stats for this past month (rounded to match UI & settlement totals)
     const stats = calculateMonthStats(currentLoopDate, attendance, baseSalary, freeAbsentsPerMonth, actualToday, effectiveStartDate);
-    const grossAccrued = stats.finalSalary;
+    const grossAccrued = Math.round(stats.finalSalary);
     
     // Total due at the end of this past month
     const totalDue = grossAccrued - totalAdvances + runningOutstanding - totalPayouts;
@@ -263,7 +274,7 @@ export function calculateBalancesChain(
     }
 
     // Compute outstanding carried forward to the next month in the chain
-    runningOutstanding = Math.max(0, totalDue - settledAmount);
+    runningOutstanding = roundCurrency(Math.max(0, totalDue - settledAmount));
   }
 
   return {

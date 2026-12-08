@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { calculateMonthStats, calculateBalancesChain } from './utils';
+import { calculateMonthStats, calculateBalancesChain, roundCurrency } from './utils';
 import { AttendanceRecord } from './types';
 
 describe('calculateMonthStats', () => {
@@ -149,5 +149,39 @@ describe('calculateBalancesChain', () => {
     expect(res.currentMonthPayouts).toBe(4000);
     const netRemainingOutstanding = Math.max(0, res.outstandingBalance - res.currentMonthPayouts);
     expect(netRemainingOutstanding).toBe(16000);
+  });
+
+  it('rounds past month finalSalary consistently when carrying forward fractional salary', () => {
+    // Nov 2026 has 30 days. With baseSalary=12345, freeAbsents=2, and 3 absences -> 29 payable days.
+    // Raw finalSalary = 29 * (12345 / 30) = 11933.5, which UI/settlements round to 11934.
+    // Partial settlement of 11334 should carry forward exactly 600 (not 599.5).
+    const attendance: AttendanceRecord = {
+      '2026-11-02': 'ABSENT',
+      '2026-11-10': 'ABSENT',
+      '2026-11-20': 'ABSENT',
+    };
+    const settlements = { '2026-11': 11334 };
+    const decToday = new Date(2026, 11, 13);
+    const decTarget = new Date(2026, 11, 1);
+
+    const res = calculateBalancesChain(decTarget, attendance, [], settlements, 12345, 2, decToday, '2026-11');
+    expect(res.outstandingBalance).toBe(600);
+  });
+
+  it('prevents IEEE-754 drift when clearing carried-forward outstanding with decimal payouts', () => {
+    const attendance: AttendanceRecord = {};
+    const cashAdvances = [
+      { id: '1', amount: 11400, date: '2026-11-10', description: 'Nov advance', type: 'ADVANCE' as const },
+      { id: '2', amount: 100.1, date: '2026-12-05', description: 'Dec part 1', type: 'PAYOUT' as const },
+      { id: '3', amount: 200.2, date: '2026-12-08', description: 'Dec part 2', type: 'PAYOUT' as const },
+      { id: '4', amount: 299.7, date: '2026-12-13', description: 'Dec final', type: 'PAYOUT' as const },
+    ];
+    const decToday = new Date(2026, 11, 13);
+    const decTarget = new Date(2026, 11, 1);
+
+    const res = calculateBalancesChain(decTarget, attendance, cashAdvances, {}, 12000, 2, decToday, '2026-11');
+    expect(res.outstandingBalance).toBe(600);
+    expect(res.currentMonthPayouts).toBe(600);
+    expect(roundCurrency(Math.max(0, res.outstandingBalance - res.currentMonthPayouts))).toBe(0);
   });
 });

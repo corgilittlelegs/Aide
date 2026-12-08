@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { X, Banknote, Trash2, Plus, AlertCircle, Calendar } from 'lucide-react';
 import { CashAdvance } from '../types';
+import { roundCurrency } from '../utils';
 
 interface QuickCashAdvanceModalProps {
   dateStr: string; // YYYY-MM-DD
@@ -40,11 +41,13 @@ export const QuickCashAdvanceModal: React.FC<QuickCashAdvanceModalProps> = ({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, []);
 
+  const maxAllowedPayout = roundCurrency(outstandingBalance);
+
   useEffect(() => {
-    if (outstandingBalance <= 0 && txType === 'PAYOUT') {
+    if (maxAllowedPayout <= 0 && txType === 'PAYOUT') {
       setTxType('ADVANCE');
     }
-  }, [outstandingBalance, txType]);
+  }, [maxAllowedPayout, txType]);
 
   // Format YYYY-MM-DD to readable date
   const readableDate = useMemo(() => {
@@ -77,8 +80,8 @@ export const QuickCashAdvanceModal: React.FC<QuickCashAdvanceModalProps> = ({
       return;
     }
 
-    if (txType === 'PAYOUT' && parsedAmount > outstandingBalance) {
-      setError(`Payout amount cannot exceed the remaining outstanding balance of ₹${outstandingBalance.toLocaleString()}.`);
+    if (txType === 'PAYOUT' && parsedAmount > maxAllowedPayout) {
+      setError(`Payout amount cannot exceed the remaining outstanding balance of ₹${maxAllowedPayout.toLocaleString()}.`);
       return;
     }
 
@@ -164,7 +167,7 @@ export const QuickCashAdvanceModal: React.FC<QuickCashAdvanceModalProps> = ({
 
           {/* New Advance Form */}
           <form onSubmit={handleSubmit} className="space-y-3.5">
-            {outstandingBalance > 0 && (
+            {maxAllowedPayout > 0 && (
               <div>
                 <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">
                   Transaction Type
@@ -188,7 +191,7 @@ export const QuickCashAdvanceModal: React.FC<QuickCashAdvanceModalProps> = ({
                 <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-1 font-medium">
                   {txType === 'ADVANCE'
                     ? "This amount will be deducted from the current month's accrued salary."
-                    : `This amount will pay off part or all of the ₹${outstandingBalance.toLocaleString()} remaining outstanding balance.`}
+                    : `This amount will pay off part or all of the ₹${maxAllowedPayout.toLocaleString()} remaining outstanding balance.`}
                 </p>
               </div>
             )}

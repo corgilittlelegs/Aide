@@ -18,7 +18,7 @@ const PWAUpdatePrompt = React.lazy(() =>
 import { AttendanceRecord, AttendanceStatus, MonthStats, CashAdvance } from './types';
 import { APP_VERSION, BASE_SALARY, FREE_ABSENTS_PER_MONTH, MONTH_NAMES } from './constants';
 import { generateUniqueSyncCode, saveTrackerData, subscribeToTracker, checkSyncCodeExists, updateSingleAttendance, addCashAdvance, deleteCashAdvance, updateConfig } from './firebase';
-import { calculateMonthStats, calculateBalancesChain, readJSON, getEffectiveStartDate } from './utils';
+import { calculateMonthStats, calculateBalancesChain, readJSON, getEffectiveStartDate, roundCurrency } from './utils';
 
 const App: React.FC = () => {
   // --- Dark Mode State ---
@@ -576,7 +576,7 @@ const App: React.FC = () => {
 
   const outstandingBalance = balanceInfo.outstandingBalance;
   const currentMonthPayouts = balanceInfo.currentMonthPayouts;
-  const remainingOutstanding = Math.max(0, outstandingBalance - currentMonthPayouts);
+  const remainingOutstanding = roundCurrency(Math.max(0, outstandingBalance - currentMonthPayouts));
   const unsettledMonths = balanceInfo.unsettledMonths;
 
   const earliestUnsettledMonth = useMemo(() => {
@@ -602,8 +602,8 @@ const App: React.FC = () => {
       .filter(adv => adv.date.startsWith(prefix) && adv.type === 'PAYOUT')
       .reduce((sum, adv) => sum + adv.amount, 0);
 
-    return Math.max(0, Math.round(mStats.finalSalary) - mAdvances + chain.outstandingBalance - mPayouts);
-  }, [earliestUnsettledMonth, attendance, cashAdvances, settlements, baseSalary, freeAbsentsPerMonth, actualToday]);
+    return roundCurrency(Math.max(0, Math.round(mStats.finalSalary) - mAdvances + chain.outstandingBalance - mPayouts));
+  }, [earliestUnsettledMonth, attendance, cashAdvances, settlements, baseSalary, freeAbsentsPerMonth, actualToday, effectiveStartDate]);
 
   const handleSettleFully = () => {
     if (!earliestUnsettledMonth) return;
@@ -647,7 +647,7 @@ const App: React.FC = () => {
   }, [cashAdvances, currentDate]);
 
   const netPayable = useMemo(() => {
-    return Math.max(0, Math.round(stats.finalSalary) - totalMonthlyCashAdvances + outstandingBalance - currentMonthPayouts);
+    return roundCurrency(Math.max(0, Math.round(stats.finalSalary) - totalMonthlyCashAdvances + outstandingBalance - currentMonthPayouts));
   }, [stats.finalSalary, totalMonthlyCashAdvances, outstandingBalance, currentMonthPayouts]);
 
 
